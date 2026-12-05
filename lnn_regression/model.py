@@ -240,6 +240,10 @@ class LogicRegressor(nn.Module):
 
     def forward_logic(self, bits):
         """Evaluate gate network on thermometer-encoded binary ADC inputs."""
+        return self._readout(self.logic_features(bits))
+
+    def logic_features(self, bits):
+        """Return the features before the dense logic blocks."""
         assert bits.ndim == 4 and bits.shape[1:] == (3 * self.frames, 16, 16)
         if self.architecture in ("mlp", "conv1d"):
             if self.projection == "charge_sum":
@@ -249,13 +253,14 @@ class LogicRegressor(nn.Module):
             else:
                 # Legacy OR projection retained for existing checkpoints.
                 proj_x, proj_y = or_projections(bits)
-            return self.forward_projected_logic(proj_x, proj_y)
-        else:
-            z = self.pool(self.conv_pointwise(self.conv_spatial(bits))).flatten(1)
-        return self._readout(z)
+            return self.projected_features(proj_x, proj_y)
+        return self.pool(self.conv_pointwise(self.conv_spatial(bits))).flatten(1)
 
     def forward_projected_logic(self, proj_x, proj_y):
         """Evaluate MLP or Conv1D after its fixed axis projection."""
+        return self._readout(self.projected_features(proj_x, proj_y))
+
+    def projected_features(self, proj_x, proj_y):
         if self.architecture == "mlp":
             x = self.proj_x(proj_x)
             y = self.proj_y(proj_y)
@@ -276,25 +281,38 @@ class LogicRegressor(nn.Module):
             z = torch.cat((x.flatten(1), y.flatten(1)), dim=1)
         else:
             raise ValueError("Only projected architectures can use this entry point")
-        return self._readout(z)
+        return z
 
     def _readout(self, z):
-        z = self.hidden2(self.hidden1(z))
-        gates = self.output_gates(z)
+        _, gates = self.hidden_and_output_gates(z)
+        return self.reduce_output_gates(gates)
+
+    def hidden_and_output_gates(self, features):
+        hidden = self.hidden2(self.hidden1(features))
+        return hidden, self.output_gates(hidden)
+
+    def reduce_output_gates(self, gates):
         return torch.cat([
             readout(gates[:, i * self.readout_bits:(i + 1) * self.readout_bits])
             for i, readout in enumerate(self.readouts)
         ], dim=1)
 
-    def forward(self, codes):
+    def stage_outputs(self, codes):
+        """Return precompression features, hidden wires and readout gates in one pass."""
         assert codes.ndim == 4 and codes.shape[1:] == (self.frames, 16, 16)
         steps = torch.arange(1, 4, device=codes.device).view(1, 1, 3, 1, 1)
         bits = (codes.unsqueeze(2) >= steps).float().flatten(1, 2)
-        raw = self.forward_logic(bits)
+        features = self.logic_features(bits)
+        hidden, gates = self.hidden_and_output_gates(features)
+        return features, hidden, gates
+
+    def forward(self, codes, *, return_gates=False):
+        _, _, gates = self.stage_outputs(codes)
+        raw = self.reduce_output_gates(gates)
         n_mean = 3 if self.task == "slim" else 4
         means = raw[:, :n_mean]
         if self.task == "slim":
-            return {"mean": means}
+            return {"mean": means, "gates": gates} if return_gates else {"mean": means}
         # Positive widths and Cholesky diagonal; units are normalized truth units.
         sigma = raw[:, n_mean:2 * n_mean]
         if self.task == "full":
@@ -310,9 +328,26 @@ class LogicRegressor(nn.Module):
         return {"mean": means, "sigma": torch.linalg.vector_norm(tril, dim=-1), "scale_tril": tril}
 
 
+SLIM_INDICES = (0, 1, 3)
+
+
+def slim_thresholds(model, device):
+    """Midpoints of adjacent normalized GroupSum levels, in gate order."""
+    if model.task != "slim":
+        raise ValueError("Threshold supervision requires Slim output groups")
+    counts = torch.arange(model.readout_bits, device=device, dtype=torch.float32) + 0.5
+    return torch.stack([(counts + group.beta) / group.tau for group in model.readouts])
+
+
+def slim_threshold_loss(gates, targets, thresholds):
+    """Squared error on hard gates, using TorchLogix's straight-through gradient."""
+    expected = targets[:, SLIM_INDICES, None] >= thresholds
+    return (gates.reshape_as(expected) - expected.to(gates.dtype)).square().mean()
+
+
 def regression_loss(pred, target, task):
     if task == "slim":
-        return torch.mean((pred["mean"] - target[:, (0, 1, 3)]) ** 2)
+        return torch.mean((pred["mean"] - target[:, SLIM_INDICES]) ** 2)
     if task == "full":
         scaled = (target - pred["mean"]) / pred["sigma"]
         return (0.5 * scaled.square() + torch.log(pred["sigma"]) +

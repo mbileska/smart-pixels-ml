@@ -531,6 +531,41 @@ requires comparable error with lower measured target resources. The compact
 LNN RTL still excludes its upstream charge-sum projectors, so a gate count
 alone is not a matched eFPGA or ASIC area result.
 
+### Frozen probes and threshold supervision
+
+Submit these independently after the Conv1D LNN and centered QKeras baseline
+have completed. Both jobs use the existing two-frame, two-bit prepared data
+and the 64-gate readout groups. Logs go to the scratch data directory.
+
+```bash
+cd ~/smart-pixels-ml
+git switch wip-mila
+git pull --ff-only origin wip-mila
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/env"
+export MPLCONFIGDIR="$DATA/mplconfig"
+
+PROBE_JOB=$(sbatch --parsable lnn_regression/della_frozen_probes.sbatch)
+TRAIN_JOB=$(sbatch --parsable lnn_regression/della_threshold_train.sbatch)
+echo "Frozen probes: $PROBE_JOB; threshold training: $TRAIN_JOB"
+squeue -j "$PROBE_JOB,$TRAIN_JOB"
+```
+
+The probes fit ridge readouts on training events and score them on validation.
+They use the 140 convolution features, the 16 hidden wires, or the final 64
+gates assigned to each target. The original GroupSum is evaluated on the same
+validation events. Find coefficients, residual widths, MAE, bias, and the
+comparison plot under `$DATA/runs_centered/conv1d_slim_frozen_probes`.
+
+Threshold training keeps the regression MSE and adds `0.1` times the average
+squared error between each hard gate and its threshold-crossing target. The
+thresholds are halfway between adjacent GroupSum levels. The run trains for
+1,000 epochs and chooses the best checkpoint by the original validation MSE.
+Find `val_comparison.png`, `test_comparison.png`, split metrics, and compact
+RTL under `$DATA/runs_centered/conv1d_slim_charge_sum_threshold`. Resubmit the
+same training script if the job hits its time limit to resume from `latest.pt`.
+
 ## Local smoke check
 
 For a small prepared dataset, first run `python -m lnn_regression.calibrate

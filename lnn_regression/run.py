@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from .model import LogicRegressor, regression_loss
+from .model import LogicRegressor, regression_loss, slim_threshold_loss, slim_thresholds
 
 
 def split_batches(folder, batch_size, shuffle=False, seed=42):
@@ -42,10 +42,12 @@ def split_batches(folder, batch_size, shuffle=False, seed=42):
         yield np.concatenate(x_parts), np.concatenate(y_parts)
 
 
-def model_batch(model, x, y, center, scale, task, device):
+def model_batch(model, x, y, center, scale, task, device, thresholds=None):
     x = torch.from_numpy(x).to(device)
     y = (torch.from_numpy(y).to(device) - center) / scale
-    return regression_loss(model(x), y, task)
+    output = model(x, return_gates=thresholds is not None)
+    aux = slim_threshold_loss(output["gates"], y, thresholds) if thresholds is not None else None
+    return regression_loss(output, y, task), aux
 
 
 def evaluate_loss(model, folder, batch_size, center, scale, task, device):
@@ -53,10 +55,16 @@ def evaluate_loss(model, folder, batch_size, center, scale, task, device):
     total, count = 0.0, 0
     with torch.no_grad():
         for x, y in split_batches(folder, batch_size):
-            loss = model_batch(model, x, y, center, scale, task, device)
+            loss, _ = model_batch(model, x, y, center, scale, task, device)
             total += loss.item() * len(y)
             count += len(y)
     return total / count
+
+
+def save_checkpoint(state, path):
+    temporary = path.with_suffix(".tmp")
+    torch.save(state, temporary)
+    temporary.replace(path)
 
 
 def train(args):
@@ -77,12 +85,25 @@ def train(args):
         raise ValueError(f"Some labels cannot be represented by GroupSum: {outside}; "
                          "rerun calibration with a larger --margin before training")
     frames = len(metadata["frames"])
+    if args.control_checkpoint is not None:
+        control = torch.load(args.control_checkpoint, map_location="cpu", weights_only=False)
+        settings = {"architecture": args.architecture, "task": args.task, "frames": frames,
+                    "readout_bits": args.readout_bits, "projection": args.projection, "seed": args.seed,
+                    "calibration": calibration, "data_metadata": metadata}
+        differences = [key for key, value in settings.items() if control.get(key) != value]
+        if differences or control.get("threshold_weight", 0.0) != 0:
+            raise ValueError(f"MSE control checkpoint is incompatible: {differences or ['threshold_weight']}")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
     device = torch.device(args.device)
     model = LogicRegressor(args.architecture, args.task, frames, args.readout_bits,
                            str(device), calibration["readout_bounds"], args.projection).to(device)
+    threshold_weight = args.threshold_weight
+    thresholds = slim_thresholds(model, device) if threshold_weight else None
+    if thresholds is not None:
+        print(f"Threshold supervision weight: {threshold_weight}; {args.readout_bits} gates per feature",
+              flush=True)
     optimizer = torch.optim.NAdam(model.parameters(), lr=args.lr)
     center = torch.tensor(calibration["label_center"], dtype=torch.float32, device=device)
     scale = torch.tensor(calibration["label_scale"], dtype=torch.float32, device=device)
@@ -96,53 +117,73 @@ def train(args):
             raise FileNotFoundError(latest_path)
         latest = torch.load(latest_path, map_location=device, weights_only=False)
         if (latest["architecture"], latest["task"], latest["frames"], latest["readout_bits"],
-                latest.get("projection", "or"), latest.get("calibration")) != (
+                latest.get("projection", "or"), latest.get("calibration"),
+                latest.get("threshold_weight", 0.0)) != (
                     args.architecture, args.task, frames, args.readout_bits,
-                    args.projection, calibration):
+                    args.projection, calibration, threshold_weight):
             raise ValueError("Resume configuration does not match latest checkpoint")
         model.load_state_dict(latest["model"])
         optimizer.load_state_dict(latest["optimizer"])
         best = latest["best_val_loss"]
         start_epoch = latest["epoch"] + 1
+        # An interruption can leave the log one epoch ahead of the checkpoint.
+        if history_path.exists() and history_path.stat().st_size:
+            with history_path.open(newline="") as history:
+                header, *rows = csv.reader(history)
+            completed = [row for row in rows if row and int(row[0]) < start_epoch]
+            if len(completed) != len(rows):
+                with history_path.open("w", newline="") as history:
+                    writer = csv.writer(history)
+                    writer.writerow(header)
+                    writer.writerows(completed)
     elif history_path.exists():
         raise FileExistsError(f"{history_path} exists; use --resume or a new --out")
-    with history_path.open("a" if args.resume else "w", newline="") as history:
+    new_history = not history_path.exists() or history_path.stat().st_size == 0
+    with history_path.open("a", newline="") as history:
         writer = csv.writer(history)
-        if not args.resume:
-            writer.writerow(("epoch", "train_loss", "val_loss"))
+        if new_history:
+            header = ("epoch", "train_loss", "val_loss")
+            writer.writerow(header + (("train_threshold_loss",) if thresholds is not None else ()))
         for epoch in range(start_epoch, args.epochs + 1):
             model.train()
-            total, count = 0.0, 0
+            total, aux_total, count = 0.0, 0.0, 0
             for x, y in split_batches(data / "train", args.batch_size, shuffle=True, seed=args.seed + epoch):
                 optimizer.zero_grad(set_to_none=True)
-                loss = model_batch(model, x, y, center, scale, args.task, device)
+                regression, aux = model_batch(model, x, y, center, scale, args.task, device,
+                                              thresholds=thresholds)
+                loss = regression if aux is None else regression + threshold_weight * aux
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"Nonfinite training loss at epoch {epoch}")
                 loss.backward()
                 optimizer.step()
-                total += loss.item() * len(y)
+                total += regression.item() * len(y)
+                if aux is not None:
+                    aux_total += aux.item() * len(y)
                 count += len(y)
             val_loss = evaluate_loss(model, data / "val", args.batch_size, center,
                                      scale, args.task, device)
             train_loss = total / count
-            writer.writerow((epoch, train_loss, val_loss))
+            row = (epoch, train_loss, val_loss)
+            aux_loss = aux_total / count
+            writer.writerow(row + ((aux_loss,) if thresholds is not None else ()))
             history.flush()
-            print(f"epoch={epoch} train={train_loss:.6f} val={val_loss:.6f}", flush=True)
+            print(f"epoch={epoch} train={train_loss:.6f} val={val_loss:.6f}" +
+                  (f" threshold_loss={aux_loss:.6f}" if thresholds is not None else ""), flush=True)
             if val_loss < best:
                 best = val_loss
-                torch.save({"model": model.state_dict(), "architecture": args.architecture,
+                save_checkpoint({"model": model.state_dict(), "architecture": args.architecture,
                             "task": args.task, "frames": frames, "readout_bits": args.readout_bits,
                             "label_center": calibration["label_center"],
                             "label_scale": calibration["label_scale"],
                             "calibration": calibration, "projection": args.projection,
-                            "seed": args.seed,
+                            "seed": args.seed, "threshold_weight": threshold_weight,
                             "best_epoch": epoch, "best_val_loss": best,
                             "data_metadata": metadata}, args.out / "best.pt")
-            torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+            save_checkpoint({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
                         "architecture": args.architecture, "task": args.task, "frames": frames,
                         "readout_bits": args.readout_bits, "label_center": calibration["label_center"],
                         "label_scale": calibration["label_scale"], "calibration": calibration,
-                        "projection": args.projection,
+                        "projection": args.projection, "threshold_weight": threshold_weight,
                         "epoch": epoch, "best_val_loss": best}, args.out / "latest.pt")
 
 
@@ -154,25 +195,30 @@ def minimum_interval_68(residual):
     return [float(values[i]), float(values[i + n - 1])]
 
 
-def evaluate(args):
-    checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
-    metadata = json.loads((Path(args.data) / "metadata.json").read_text())
+def load_regressor(checkpoint_path, data, device):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    metadata = json.loads((data / "metadata.json").read_text())
     calibration = checkpoint.get("calibration")
     if len(metadata["frames"]) != checkpoint["frames"]:
         raise ValueError("Checkpoint and prepared data disagree on time frames")
     if calibration is not None:
-        current_calibration = json.loads((Path(args.data) / "calibration.json").read_text())
+        current_calibration = json.loads((data / "calibration.json").read_text())
         if current_calibration != calibration:
             raise ValueError("Checkpoint and prepared data disagree on calibration")
     elif metadata["label_scale"] != checkpoint["label_scale"]:
         raise ValueError("Legacy checkpoint and prepared data disagree on scale")
-    device = torch.device(args.device)
     model = LogicRegressor(checkpoint["architecture"], checkpoint["task"],
                            checkpoint["frames"], checkpoint["readout_bits"], str(device),
                            calibration["readout_bounds"] if calibration else None,
                            checkpoint.get("projection", "or")).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()  # TorchLogix selects hard LUTs in eval mode.
+    return model, checkpoint
+
+
+def evaluate(args):
+    device = torch.device(args.device)
+    model, checkpoint = load_regressor(args.checkpoint, Path(args.data), device)
     scale = np.asarray(checkpoint["label_scale"], dtype=np.float32)
     center = np.asarray(checkpoint.get("label_center", [0.0] * 4), dtype=np.float32)
     rows = []
@@ -202,6 +248,8 @@ def evaluate(args):
                "architecture": checkpoint["architecture"], "best_epoch": checkpoint["best_epoch"],
                "best_val_loss": checkpoint["best_val_loss"],
                "projection": checkpoint.get("projection", "or")}
+    if checkpoint.get("threshold_weight"):
+        metrics["threshold_weight"] = checkpoint["threshold_weight"]
     plot_keys = ["x", "y", "cotB"] if checkpoint["task"] == "slim" else ["x", "y", "cotA", "cotB"]
     fig, axes = plt.subplots(1, len(plot_keys), figsize=(4.2 * len(plot_keys), 3.8))
     pulls = {}
@@ -276,6 +324,10 @@ def main():
     train_p.add_argument("--batch-size", type=int, default=5000)
     train_p.add_argument("--readout-bits", type=int, default=64)
     train_p.add_argument("--lr", type=float, default=1e-3)
+    train_p.add_argument("--threshold-weight", type=float, default=0.0,
+                         help="Slim auxiliary gate loss weight; zero uses only the regression loss")
+    train_p.add_argument("--control-checkpoint", type=Path,
+                         help="Verify data, calibration, architecture and seed against an MSE control")
     train_p.add_argument("--seed", type=int, default=42)
     train_p.add_argument("--resume", action="store_true", help="Continue from latest.pt in --out")
     train_p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -287,6 +339,11 @@ def main():
     eval_p.add_argument("--batch-size", type=int, default=5000)
     eval_p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
+    if args.command == "train":
+        if not math.isfinite(args.threshold_weight) or args.threshold_weight < 0:
+            train_p.error("--threshold-weight must be finite and nonnegative")
+        if args.threshold_weight and args.task != "slim":
+            train_p.error("--threshold-weight requires --task slim")
     (train if args.command == "train" else evaluate)(args)
 
 
