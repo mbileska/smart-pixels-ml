@@ -602,6 +602,12 @@ The width run writes `val_comparison.png` and `test_comparison.png` under
 `val/comparison.png`, `test/comparison.png`, baseline overlays and weighted
 RTL under `$DATA/runs_centered/conv1d_slim_fixed_probe`.
 
+### Quantization-aware training on the TorchLogix regression branch
+
+The [TorchLogix implementation contract and Della runbook](torchlogix_regression.md)
+specify the signed weighted reduction, learnable convolution wiring, editable
+installation, and checks before launching the two warm-start runs.
+
 ## Local smoke check
 
 For a small prepared dataset, first run `python -m lnn_regression.calibrate

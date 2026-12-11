@@ -32,12 +32,16 @@ def quantize(weights, bias, bits):
     if not np.isfinite(int_weights).all() or not np.isfinite(int_bias).all() or (
             np.abs(int_weights).max() > max_code or np.abs(int_bias).max() >= 2 ** 52):
         raise ValueError(f"Coefficients or bias exceed the {bits}-bit format")
-    int_weights, int_bias = int_weights.astype(np.int64), int_bias.astype(np.int64)
+    return integer_format(int_weights.astype(np.int64), int_bias.astype(np.int64), fractional, bits)
+
+
+def integer_format(int_weights, int_bias, fractional, bits):
+    """Package signed integer coefficients and an overflow-safe accumulator width."""
     # Include every intermediate partial sum, even before the bias is added.
     low = np.minimum(int_weights, 0).sum(1) + np.minimum(int_bias, 0)
     high = np.maximum(int_weights, 0).sum(1) + np.maximum(int_bias, 0)
     acc_bits = 1 + max(int(~low.min()).bit_length(), int(high.max()).bit_length())
-    return {"coefficient_bits": bits, "fractional_bits": fractional.tolist(),
+    return {"coefficient_bits": bits, "fractional_bits": np.asarray(fractional).tolist(),
             "accumulator_bits": acc_bits, "weights": int_weights.tolist(), "bias": int_bias.tolist()}
 
 
