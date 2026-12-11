@@ -53,7 +53,8 @@ def main():
     model = LogicRegressor(checkpoint["architecture"], checkpoint["task"],
                            checkpoint["frames"], checkpoint["readout_bits"], "cpu",
                            calibration["readout_bounds"] if calibration else None,
-                           checkpoint.get("projection", "or"))
+                           checkpoint.get("projection", "or"),
+                           hidden_width=checkpoint.get("hidden_width", 16))
     model.load_state_dict(checkpoint["model"])
     model.eval()
     compact = checkpoint["architecture"] == "conv1d" and checkpoint.get("projection") == "charge_sum"
@@ -136,6 +137,7 @@ def main():
         "count_output_bits": (3 * math.ceil(math.log2(checkpoint["readout_bits"] + 1))
                               if compact else None),
         "feature_names": parameter_names,
+        "hidden_width": model.hidden_width,
         "projection": checkpoint.get("projection", "or"),
         "circuit_gate_count": len(circuit.gates),
         "circuit_sum_nodes": len(circuit.sum_nodes),

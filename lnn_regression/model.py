@@ -7,7 +7,7 @@ from torch import nn
 from torchlogix.layers import GroupSum, LogicConv2d, LogicDense, OrPooling2d
 
 
-def reduce_gates(input_width, output_width, device):
+def reduce_gates(input_width, output_width, device, min_layers=1):
     """Binary fan-in requires staged reductions to cover every input wire."""
     layers = []
     width = input_width
@@ -16,6 +16,10 @@ def reduce_gates(input_width, output_width, device):
         layers.append(LogicDense(width, next_width, device=device,
                                  parametrization_kwargs={"forward_sampling": "hard"}))
         width = next_width
+    for _ in range(min_layers - len(layers) - 1):
+        layers.append(LogicDense(width, output_width, device=device,
+                                 parametrization_kwargs={"forward_sampling": "hard"}))
+        width = output_width
     layers.append(LogicDense(width, output_width, device=device,
                              parametrization_kwargs={"forward_sampling": "hard"}))
     return nn.Sequential(*layers)
@@ -130,17 +134,20 @@ class CompactChargeCircuitReadout(nn.Module):
     The upstream charge-sum projectors are outside this compact circuit.
     """
 
-    def __init__(self, regressor):
+    def __init__(self, regressor, *, features_only=False):
         super().__init__()
         if regressor.projection != "charge_sum" or regressor.architecture != "conv1d":
             raise ValueError("Compact charge interface requires Conv1D charge_sum")
         self.regressor = regressor
+        self.features_only = features_only
 
     def forward(self, projected_bits):
         branch_width = self.regressor.frames * 16 * 6
         assert projected_bits.ndim == 2 and projected_bits.shape[1] == 2 * branch_width
-        return self.regressor.forward_projected_logic(
-            projected_bits[:, :branch_width], projected_bits[:, branch_width:])
+        proj_x, proj_y = projected_bits[:, :branch_width], projected_bits[:, branch_width:]
+        if self.features_only:
+            return self.regressor.projected_features(proj_x, proj_y)
+        return self.regressor.forward_projected_logic(proj_x, proj_y)
 
 
 class LogicRegressor(nn.Module):
@@ -153,7 +160,7 @@ class LogicRegressor(nn.Module):
     """
 
     def __init__(self, architecture="mlp", task="slim", frames=2, readout_bits=64,
-                 device="cpu", readout_bounds=None, projection="or"):
+                 device="cpu", readout_bounds=None, projection="or", *, hidden_width=16):
         super().__init__()
         if architecture not in ("mlp", "conv1d", "conv2d"):
             raise ValueError(architecture)
@@ -167,6 +174,9 @@ class LogicRegressor(nn.Module):
             raise ValueError("This charge projection is unsupported for the architecture")
         self.architecture, self.task, self.frames = architecture, task, frames
         self.projection = projection
+        if hidden_width < 2 or (hidden_width != 16 and architecture != "conv1d"):
+            raise ValueError("Only Conv1D supports a custom hidden width of at least two wires")
+        self.hidden_width = hidden_width
         if readout_bits < 1:
             raise ValueError("readout_bits must be positive")
         self.readout_bits = readout_bits
@@ -192,9 +202,9 @@ class LogicRegressor(nn.Module):
             self.proj_y = LogicConv2d(in_dim=(16, 1), channels=conv_channels, num_kernels=5,
                                       tree_depth=tree_depth, receptive_field_size=(3, 1), device=device,
                                       parametrization_kwargs={"forward_sampling": "hard"})
-            self.hidden1 = reduce_gates(140, 16, device)
-            self.hidden2 = gate(16, 16)
-            head_in = 16
+            self.hidden1 = reduce_gates(140, hidden_width, device, min_layers=4)
+            self.hidden2 = gate(hidden_width, hidden_width)
+            head_in = hidden_width
         else:
             self.conv_spatial = LogicConv2d(in_dim=(16, 16), channels=channels, num_kernels=5,
                                             tree_depth=3, receptive_field_size=3, device=device,
@@ -297,12 +307,16 @@ class LogicRegressor(nn.Module):
             for i, readout in enumerate(self.readouts)
         ], dim=1)
 
-    def stage_outputs(self, codes):
-        """Return precompression features, hidden wires and readout gates in one pass."""
+    def features_from_codes(self, codes):
+        """Return precompression features from the integer ADC codes."""
         assert codes.ndim == 4 and codes.shape[1:] == (self.frames, 16, 16)
         steps = torch.arange(1, 4, device=codes.device).view(1, 1, 3, 1, 1)
         bits = (codes.unsqueeze(2) >= steps).float().flatten(1, 2)
-        features = self.logic_features(bits)
+        return self.logic_features(bits)
+
+    def stage_outputs(self, codes):
+        """Return precompression features, hidden wires and readout gates in one pass."""
+        features = self.features_from_codes(codes)
         hidden, gates = self.hidden_and_output_gates(features)
         return features, hidden, gates
 

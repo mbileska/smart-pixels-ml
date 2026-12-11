@@ -76,8 +76,8 @@ def probe_stage(name, train, val, target, penalty, gates_per_target):
     return np.column_stack(predictions), {"weights": weights, "bias": biases}
 
 
-def validation_metrics(prediction, truth):
-    return {"n": len(truth), "split": "val", **{
+def split_metrics(prediction, truth, split):
+    return {"n": len(truth), "split": split, **{
         key: residual_metrics(prediction[:, index], truth[:, index], key)
         for index, key in enumerate(FEATURES)}}
 
@@ -115,13 +115,13 @@ def main():
               "train_events": counts["train"], "val_events": counts["val"],
               "ridge": args.ridge, "target_order": list(FEATURES),
               "label_center": center.tolist(), "label_scale": scale.tolist(),
-              "control": validation_metrics(control * scale + center, truth_val), "probes": {}}
+              "control": split_metrics(control * scale + center, truth_val, "val"), "probes": {}}
     plot_metrics = [report["control"]]
     labels = ["Original GroupSum"]
     for name, (_, label) in STAGES.items():
         prediction, coefficients = probe_stage(name, train[name], val[name], target, args.ridge,
                                                model.readout_bits)
-        metrics = validation_metrics(prediction * scale + center, truth_val)
+        metrics = split_metrics(prediction * scale + center, truth_val, "val")
         report["probes"][name] = {"metrics": metrics, **coefficients}
         plot_metrics.append(metrics)
         labels.append(label)

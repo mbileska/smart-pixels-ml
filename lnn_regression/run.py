@@ -98,7 +98,8 @@ def train(args):
     random.seed(args.seed)
     device = torch.device(args.device)
     model = LogicRegressor(args.architecture, args.task, frames, args.readout_bits,
-                           str(device), calibration["readout_bounds"], args.projection).to(device)
+                           str(device), calibration["readout_bounds"], args.projection,
+                           hidden_width=args.hidden_width).to(device)
     threshold_weight = args.threshold_weight
     thresholds = slim_thresholds(model, device) if threshold_weight else None
     if thresholds is not None:
@@ -118,9 +119,9 @@ def train(args):
         latest = torch.load(latest_path, map_location=device, weights_only=False)
         if (latest["architecture"], latest["task"], latest["frames"], latest["readout_bits"],
                 latest.get("projection", "or"), latest.get("calibration"),
-                latest.get("threshold_weight", 0.0)) != (
+                latest.get("threshold_weight", 0.0), latest.get("hidden_width", 16)) != (
                     args.architecture, args.task, frames, args.readout_bits,
-                    args.projection, calibration, threshold_weight):
+                    args.projection, calibration, threshold_weight, args.hidden_width):
             raise ValueError("Resume configuration does not match latest checkpoint")
         model.load_state_dict(latest["model"])
         optimizer.load_state_dict(latest["optimizer"])
@@ -177,6 +178,7 @@ def train(args):
                             "label_scale": calibration["label_scale"],
                             "calibration": calibration, "projection": args.projection,
                             "seed": args.seed, "threshold_weight": threshold_weight,
+                            "hidden_width": args.hidden_width,
                             "best_epoch": epoch, "best_val_loss": best,
                             "data_metadata": metadata}, args.out / "best.pt")
             save_checkpoint({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -184,6 +186,7 @@ def train(args):
                         "readout_bits": args.readout_bits, "label_center": calibration["label_center"],
                         "label_scale": calibration["label_scale"], "calibration": calibration,
                         "projection": args.projection, "threshold_weight": threshold_weight,
+                        "hidden_width": args.hidden_width,
                         "epoch": epoch, "best_val_loss": best}, args.out / "latest.pt")
 
 
@@ -210,7 +213,8 @@ def load_regressor(checkpoint_path, data, device):
     model = LogicRegressor(checkpoint["architecture"], checkpoint["task"],
                            checkpoint["frames"], checkpoint["readout_bits"], str(device),
                            calibration["readout_bounds"] if calibration else None,
-                           checkpoint.get("projection", "or")).to(device)
+                           checkpoint.get("projection", "or"),
+                           hidden_width=checkpoint.get("hidden_width", 16)).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()  # TorchLogix selects hard LUTs in eval mode.
     return model, checkpoint
@@ -247,7 +251,8 @@ def evaluate(args):
     metrics = {"n": len(df), "split": args.split, "task": checkpoint["task"],
                "architecture": checkpoint["architecture"], "best_epoch": checkpoint["best_epoch"],
                "best_val_loss": checkpoint["best_val_loss"],
-               "projection": checkpoint.get("projection", "or")}
+               "projection": checkpoint.get("projection", "or"),
+               "hidden_width": model.hidden_width}
     if checkpoint.get("threshold_weight"):
         metrics["threshold_weight"] = checkpoint["threshold_weight"]
     plot_keys = ["x", "y", "cotB"] if checkpoint["task"] == "slim" else ["x", "y", "cotA", "cotB"]
@@ -323,6 +328,8 @@ def main():
     train_p.add_argument("--epochs", type=int, default=1000)
     train_p.add_argument("--batch-size", type=int, default=5000)
     train_p.add_argument("--readout-bits", type=int, default=64)
+    train_p.add_argument("--hidden-width", type=int, default=16,
+                         help="Hidden wire count for Conv1D")
     train_p.add_argument("--lr", type=float, default=1e-3)
     train_p.add_argument("--threshold-weight", type=float, default=0.0,
                          help="Slim auxiliary gate loss weight; zero uses only the regression loss")

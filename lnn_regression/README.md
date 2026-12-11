@@ -566,6 +566,42 @@ Find `val_comparison.png`, `test_comparison.png`, split metrics, and compact
 RTL under `$DATA/runs_centered/conv1d_slim_charge_sum_threshold`. Resubmit the
 same training script if the job hits its time limit to resume from `latest.pt`.
 
+### Wider Conv1D and fixed-point probe
+
+The width run keeps the original loss, convolution layout, dense stage
+count and three 64-gate readout groups. It widens the hidden wires from 16
+to 64, trains for 1,000 epochs, and exports validation and test comparisons
+against the original LNN and centered QKeras. Resubmit the same script to
+resume after a time limit.
+
+The fixed-point job reuses the frozen 140-feature probe coefficients in
+`conv1d_slim_frozen_probes/metrics.json`. It evaluates the floating-point
+reference and signed 4-, 6-, 8- and 12-bit coefficients on validation and
+test without refitting. Per-target powers of two set the fixed-point scale.
+The 8-bit RTL uses conditional constants and signed adders. Its interface
+begins at the projected charge bits and outputs signed accumulators.
+`quantization.json` gives their widths, scales and target order. FPGA area
+and timing require synthesis with the desired projectors and output interface.
+
+```bash
+cd ~/smart-pixels-ml
+git switch wip-mila
+git pull --ff-only origin wip-mila
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/env"
+export MPLCONFIGDIR="$DATA/mplconfig"
+WIDE_JOB=$(sbatch --parsable lnn_regression/della_wide_train.sbatch)
+FIXED_JOB=$(sbatch --parsable lnn_regression/della_fixed_probe.sbatch)
+printf '%s %s\n' "${WIDE_JOB%%;*}" "${FIXED_JOB%%;*}" > "$DATA/conv1d_width_fixed_jobs.txt"
+echo "Wider Conv1D: $WIDE_JOB; fixed-point probe: $FIXED_JOB"
+```
+
+The width run writes `val_comparison.png` and `test_comparison.png` under
+`$DATA/runs_centered/conv1d_slim_charge_sum_h64`. The probe writes
+`val/comparison.png`, `test/comparison.png`, baseline overlays and weighted
+RTL under `$DATA/runs_centered/conv1d_slim_fixed_probe`.
+
 ## Local smoke check
 
 For a small prepared dataset, first run `python -m lnn_regression.calibrate
