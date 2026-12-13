@@ -157,3 +157,72 @@ validation and report test residuals and compact RTL. The learnable model
 also reports the fraction of convolution leaf wires that changed. Outputs
 are under `runs_centered/conv1d_slim_weighted_qat_fixed` and
 `runs_centered/conv1d_slim_weighted_qat_learnable` on scratch.
+
+## Paired seed repeats, β diagnostics and FPGA synthesis
+
+After seed 42 completes, array tasks `2–5` run paired repeats for seeds 43 and
+44. Every run uses the same frozen initialization and 1,000 epochs. Within
+each pair the data order and training settings match. This measures
+sensitivity to training order for this warm start. The new run directories
+end in `_s43` or `_s44`.
+
+```bash
+cd ~/smart-pixels-ml
+git switch wip-mila
+git pull --ff-only origin wip-mila
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/torchlogix_regression_env"
+RUNS="$DATA/runs_centered"
+
+SEEDS=$(sbatch --parsable --array=2-5 lnn_regression/della_weighted_train.sbatch)
+BETA=$(sbatch --parsable lnn_regression/della_beta_bias.sbatch)
+printf '%s %s\n' "${SEEDS%%;*}" "${BETA%%;*}" > "$DATA/weighted_qat_followup.jobs"
+
+BUNDLE="$RUNS/weighted_qat_vivado"
+python -m lnn_regression.stage_weighted_synth --runs "$RUNS" --out "$BUNDLE"
+tar -czf "$BUNDLE.tar.gz" -C "$RUNS" "$(basename "$BUNDLE")"
+```
+
+The β job uses the existing seed-42 models and saved QKeras predictions.
+It checks truth row alignment and reports bias and MAE in identical 5° bins
+on validation and test. The plot also shows the change in true-angle
+population across the splits. Find `beta_bias.png`, `beta_bias.pdf` and
+`beta_bins.csv` under `runs_centered/weighted_qat_beta_bias`.
+
+After the seed array completes, run the summary:
+
+```bash
+cd ~/smart-pixels-ml
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/torchlogix_regression_env"
+RUNS="$DATA/runs_centered"
+read -r SEEDS BETA < "$DATA/weighted_qat_followup.jobs"
+sacct -j "$SEEDS,$BETA" --format=JobID,State,ExitCode,Elapsed
+python -m lnn_regression.weighted_seed_summary --runs "$RUNS" --out "$RUNS/weighted_qat_seeds"
+```
+
+The summary reports the mean and standard deviation of the paired changes
+and the number of seeds that favor learned wiring. Negative deltas mean
+lower error with learned wiring.
+
+The Vivado archive contains the original fixed and learnable seed-42
+designs, with identical 384-bit inputs and a common signed output width.
+Each wrapper registers the inputs and outputs so the routed core has a
+register-to-register timing path. Transfer the archive to the SmartPixels
+Vivado host (`cmstrigger02` in the synthesis repo's setup) and run:
+
+```bash
+tar -xzf weighted_qat_vivado.tar.gz
+cd weighted_qat_vivado
+source /opt/Xilinx/Vitis/2024.1/settings64.sh
+bash run_weighted_vivado.sh
+cat reports/summary.tsv
+```
+
+The default proxy is Xilinx `xcvu13p-flga2577-2-e` at 25 ns. The bundle
+reports routed setup slack, datapath delay, CLB LUTs and registers, and carry
+and DSP cell counts, plus the full synthesis and route reports. The measured
+boundary starts with projected charge bits and ends with signed integer
+accumulators. These are FPGA proxy measurements of the registered cores.

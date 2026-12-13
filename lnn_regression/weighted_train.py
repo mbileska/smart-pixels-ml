@@ -180,7 +180,9 @@ def main():
     for epoch in range(first_epoch, args.epochs + 1):
         model.train()
         total_loss, train_rows = 0., 0
-        for x, y in split_batches(args.data / "train", args.batch_size, shuffle=True, seed=args.seed + epoch):
+        # Keep seed 42 reproducible and avoid reusing its epoch orders in the repeats.
+        epoch_seed = args.seed + epoch if args.seed == 42 else np.random.SeedSequence([args.seed, epoch])
+        for x, y in split_batches(args.data / "train", args.batch_size, shuffle=True, seed=epoch_seed):
             optimizer.zero_grad(set_to_none=True)
             loss = loss_on_batch(model, x, y, center_tensor, scale_tensor, device)
             if not torch.isfinite(loss):
@@ -214,7 +216,8 @@ def main():
     best = torch.load(best_path, map_location="cpu", weights_only=False)
     model.load_state_dict(best["model"])
     report = {"architecture": "weighted_conv1d", "task": "slim", "projection": "charge_sum",
-              "wiring": args.wiring, "best_epoch": best["epoch"], "best_val_loss": best["best_loss"]}
+              "wiring": args.wiring, "seed": args.seed,
+              "best_epoch": best["epoch"], "best_val_loss": best["best_loss"]}
     if args.wiring == "learnable":
         report["changed_leaf_fraction"] = changed_wire_fraction(model, initial_wires)
         print(f"Changed convolution leaf fractions: {report['changed_leaf_fraction']}", flush=True)
