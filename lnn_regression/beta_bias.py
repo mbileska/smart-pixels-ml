@@ -3,6 +3,7 @@
 import argparse
 import copy
 import csv
+import json
 from pathlib import Path
 
 import matplotlib
@@ -13,12 +14,14 @@ import pandas as pd
 import torch
 
 from .rounding_check import TRUTH_COLUMNS
+from .reference_baseline import minimum_interval_68
 from .run import split_batches
-from .weighted_train import warm_start
+from .weighted_train import BETA_WINDOW_DEG, warm_start
 
 
 METHODS = {"qkeras": "QKeras", "frozen": "Frozen 8-bit",
-           "fixed": "8-bit QAT fixed", "learnable": "8-bit QAT learnable"}
+           "fixed": "8-bit QAT fixed", "learnable": "8-bit QAT learnable",
+           "beta_acceptance": "β acceptance weighted", "beta_y10": "10 y kernels"}
 EDGES = np.arange(0., 181., 5.)
 
 
@@ -107,46 +110,79 @@ def plot(results, min_events, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("data", "checkpoint", "quantization", "fixed", "learnable", "qkeras", "out"):
+    for arg in ("data", "checkpoint", "quantization", "learnable", "qkeras", "out"):
         parser.add_argument(f"--{arg}", type=Path, required=True)
+    parser.add_argument("--fixed", type=Path)
+    parser.add_argument("--acceptance", type=Path)
+    parser.add_argument("--wide", type=Path)
     parser.add_argument("--batch-size", type=int, default=5000)
     parser.add_argument("--min-events", type=int, default=100)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     if args.min_events < 2 or args.batch_size < 1:
         parser.error("Use at least two events for a plotted bin and a positive batch size")
+    if bool(args.acceptance) != bool(args.wide) or bool(args.fixed) == bool(args.acceptance):
+        parser.error("Supply either --fixed or both --acceptance and --wide")
 
     device = torch.device(args.device)
-    args.wiring = "fixed"
-    frozen, metadata, center, scale, _ = warm_start(args, device)
-    fixed, fixed_config = load_trained(copy.deepcopy(frozen), args.fixed, "fixed")
     args.wiring = "learnable"
-    learned, _, _, _, _ = warm_start(args, device)
+    learned, metadata, center, scale, _ = warm_start(args, device)
     learned, learned_config = load_trained(learned, args.learnable, "learnable")
-    if fixed_config != learned_config or fixed_config["seed"] != 42:
-        raise ValueError("Expected the paired seed-42 reference checkpoints")
-    models = {"frozen": frozen, "fixed": fixed, "learnable": learned}
+    if learned_config["seed"] != 42:
+        raise ValueError("Expected the seed-42 learnable reference checkpoint")
+    models = {"learnable": learned}
+    if args.fixed:
+        args.wiring = "fixed"
+        frozen, _, _, _, _ = warm_start(args, device)
+        fixed, fixed_config = load_trained(copy.deepcopy(frozen), args.fixed, "fixed")
+        if fixed_config != learned_config:
+            raise ValueError("Expected the paired seed-42 reference checkpoints")
+        models = {"frozen": frozen, "fixed": fixed, **models}
+    else:
+        for variant, path in (("beta_acceptance", args.acceptance), ("beta_y10", args.wide)):
+            model, _, _, _, _ = warm_start(args, device, variant=variant)
+            models[variant], config = load_trained(model, path, "learnable")
+            if config.pop("variant", None) != variant:
+                raise ValueError(f"Expected {variant} in {path}")
+            config.pop("beta_acceptance", None)
+            if config != learned_config:
+                raise ValueError(f"Training settings or warm-start files differ in {path}")
 
-    results, rows = {}, []
+    results, rows, window_results = {}, [], {}
     for split in ("val", "test"):
         truth, predictions = predict_split(models, args.data / split, args.qkeras, metadata["counts"][split],
                                            args.batch_size, device, center, scale)
         results[split] = {name: bin_metrics(truth, prediction) for name, prediction in predictions.items()}
         print(f"{split}: {len(truth):,} matched events, true β mean={truth.mean():.3f}°", flush=True)
+        low, high = BETA_WINDOW_DEG
+        in_window = (low <= truth) & (truth <= high)
+        window_results[split] = {"n": int(in_window.sum()), "models": {}}
         for name, (counts, means, maes, ses) in results[split].items():
             global_residual = predictions[name] - truth
             print(f"  {METHODS[name]}: β bias={global_residual.mean():+.3f}°, "
                   f"MAE={np.abs(global_residual).mean():.3f}°", flush=True)
+            if in_window.any():
+                residual = global_residual[in_window]
+                lo, hi = minimum_interval_68(residual)
+                metrics = {"bias_deg": float(residual.mean()), "mae_deg": float(np.abs(residual).mean()),
+                           "interval_68_deg": [lo, hi], "interval_68_width_deg": hi - lo}
+                window_results[split]["models"][name] = metrics
+                print(f"    {low:g}–{high:g}° ({len(residual):,} events): "
+                      f"width={hi - lo:.3f}°, MAE={metrics['mae_deg']:.3f}°, bias={metrics['bias_deg']:+.3f}°",
+                      flush=True)
             for i, (n, mean, mae, se) in enumerate(zip(counts, means, maes, ses, strict=True)):
                 rows.append({"split": split, "model": name, "low_deg": EDGES[i], "high_deg": EDGES[i + 1],
                              "n": int(n), "bias_deg": mean if n else "", "mae_deg": mae if n else "",
-                             "bias_se_deg": se if n > 1 else ""})
+                             "bias_se_deg": se if n > 1 else "",
+                             "residual_std_deg": se * np.sqrt(n) if n > 1 else ""})
 
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "beta_bins.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
+    (args.out / "beta_window.json").write_text(json.dumps(
+        {"window_deg": BETA_WINDOW_DEG, **window_results}, indent=2, allow_nan=False) + "\n")
     plot(results, args.min_events, args.out)
     print(args.out / "beta_bias.png")
 

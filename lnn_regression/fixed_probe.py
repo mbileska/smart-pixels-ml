@@ -76,6 +76,7 @@ def evaluate(model, folder, n_rows, batch_size, device, weights, bias, formats, 
 def weighted_top(input_bits, fmt):
     """Emit signed conditional constants and balanced adder trees."""
     width = fmt["accumulator_bits"]
+    features = len(fmt["weights"][0])
 
     def literal(value):
         return f"{width}'sh{int(value) % (1 << width):x}"
@@ -86,7 +87,7 @@ def weighted_top(input_bits, fmt):
              f"    input wire [{input_bits - 1}:0] projected_bits,",
              f"    output wire [{len(FEATURES) * width - 1}:0] scores_flat",
              ");",
-             f"    wire [{N_FEATURES - 1}:0] features;",
+             f"    wire [{features - 1}:0] features;",
              "    circuit u_circuit (.inp(projected_bits), .out(features));"]
     for index, (target, weights, bias) in enumerate(zip(FEATURES, fmt["weights"], fmt["bias"], strict=True)):
         terms = []
@@ -125,11 +126,13 @@ def export_rtl(model, fmt, out):
     projected = torch.cat(charge_sum_projections(bits, model.frames), dim=1)
     with torch.no_grad():
         expected = model.features_from_codes(codes).bool()
+    if np.shape(fmt["weights"]) != (len(FEATURES), expected.shape[1]):
+        raise ValueError("Readout coefficients must match the convolution feature width")
     core = CompactChargeCircuitReadout(model, features_only=True)
     circuit = Circuit.from_model(core, input_shape=(input_bits,))
     circuit.simplify()
-    if len(circuit.outputs) != N_FEATURES or circuit.sum_nodes:
-        raise RuntimeError("Expected 140 Boolean outputs from the frozen convolution")
+    if len(circuit.outputs) != expected.shape[1] or circuit.sum_nodes:
+        raise RuntimeError("Expected one Boolean circuit output per convolution feature")
     if not torch.equal(circuit(projected).bool(), expected):
         raise RuntimeError("Exported convolution features differ from hard LUT inference")
 
@@ -138,6 +141,7 @@ def export_rtl(model, fmt, out):
     (out / "weighted_top.sv").write_text(weighted_top(input_bits, fmt))
     return {"coefficient_bits": fmt["coefficient_bits"], "external_input_bits": input_bits,
             "output_bits": len(FEATURES) * fmt["accumulator_bits"],
+            "feature_bits": expected.shape[1],
             "frontend_gate_count": len(circuit.gates)}
 
 

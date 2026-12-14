@@ -226,3 +226,50 @@ reports routed setup slack, datapath delay, CLB LUTs and registers, and carry
 and DSP cell counts, plus the full synthesis and route reports. The measured
 boundary starts with projected charge bits and ends with signed integer
 accumulators. These are FPGA proxy measurements of the registered cores.
+
+## β acceptance and y-projection trials
+
+Both runs start from the same frozen Conv1D and 8-bit probe initialization as
+the original seed-42 learnable run. They use the same inputs, optimizer, batch
+order, 1,000 epochs and unweighted validation MSE for checkpoint selection.
+
+- Array task 0 gives the β squared error four times the relative weight
+  between 75° and 105°. This window approximates the angular span of the
+  16 mm sensor at a 30 mm production distance for straight tracks. The average β weight is
+  normalized to one using only the training split. The x and y losses retain
+  their original weighting.
+- Array task 1 uses the original loss and increases the y branch from five to
+  ten learnable kernels. The 70 added Boolean features connect only to β with
+  signed 8-bit coefficients. Their coefficients start at zero, preserving the
+  reference warm-start predictions. The original 140 features remain shared.
+
+On Della, submit the trials and their report together:
+
+```bash
+cd ~/smart-pixels-ml
+git switch wip-mila
+git pull --ff-only origin wip-mila
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/torchlogix_regression_env"
+
+TRIALS=$(sbatch --parsable lnn_regression/della_beta_trials.sbatch)
+TRIALS=${TRIALS%%;*}
+REPORT=$(sbatch --parsable --dependency="afterok:$TRIALS" lnn_regression/della_beta_trial_report.sbatch)
+printf '%s %s\n' "$TRIALS" "${REPORT%%;*}" > "$DATA/weighted_qat_beta_trials.jobs"
+printf 'β trials %s\nReport %s\n' "$TRIALS" "$REPORT"
+```
+
+The report compares the new trials with the seed-42 learnable reference and
+QKeras on validation and test. Look at the all-target residual intervals and
+the β bias and MAE curves. `beta_window.json` gives width, MAE and bias for
+events with true β between 75° and 105°.
+
+```bash
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+read -r TRIALS REPORT < "$DATA/weighted_qat_beta_trials.jobs"
+sacct -j "$TRIALS,$REPORT" --format=JobID,JobName%20,State,ExitCode,Elapsed
+tail -n 50 "$DATA/lnn-beta-report-$REPORT.out"
+RESULTS="$DATA/runs_centered/weighted_qat_beta_trials"
+ls -lh "$RESULTS/"{val_comparison.png,test_comparison.png,beta_bias.pdf,beta_bins.csv,beta_window.json}
+```
