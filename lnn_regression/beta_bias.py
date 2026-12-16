@@ -80,7 +80,17 @@ def predict_split(models, folder, qkeras, expected_count, batch_size, device, ce
                                **{name: angle(cot) for name, cot in results.items()}}
 
 
-def plot(results, min_events, out):
+def window_metrics(residual, truth_deg):
+    low, high = BETA_WINDOW_DEG
+    selected = residual[(low <= truth_deg) & (truth_deg <= high)]
+    if not len(selected):
+        return {"n": 0}
+    lo, hi = minimum_interval_68(selected)
+    return {"n": len(selected), "mean": float(selected.mean()), "mae": float(np.abs(selected).mean()),
+            "interval_68": [lo, hi], "interval_68_width": hi - lo, "unit": "deg"}
+
+
+def plot(results, min_events, out, methods=METHODS):
     fig, axes = plt.subplots(3, 2, figsize=(12, 7.5), sharex=True, sharey="row",
                              layout="constrained", gridspec_kw={"height_ratios": [2, 2, 1]})
     centers = (EDGES[:-1] + EDGES[1:]) / 2
@@ -88,7 +98,7 @@ def plot(results, min_events, out):
         axes[0, col].set_title(split.capitalize())
         for i, (name, (n, bias, mae, stderr)) in enumerate(entries.items()):
             keep = n >= min_events
-            label, color = METHODS[name], f"C{i}"
+            label, color = methods[name], f"C{i}"
             axes[0, col].errorbar(centers, np.where(keep, bias, np.nan),
                                   yerr=np.where(keep, stderr, np.nan), color=color,
                                   label=label, marker=".", markersize=4, linewidth=1)
@@ -155,20 +165,20 @@ def main():
         results[split] = {name: bin_metrics(truth, prediction) for name, prediction in predictions.items()}
         print(f"{split}: {len(truth):,} matched events, true β mean={truth.mean():.3f}°", flush=True)
         low, high = BETA_WINDOW_DEG
-        in_window = (low <= truth) & (truth <= high)
-        window_results[split] = {"n": int(in_window.sum()), "models": {}}
+        window_results[split] = {"n": 0, "models": {}}
         for name, (counts, means, maes, ses) in results[split].items():
             global_residual = predictions[name] - truth
             print(f"  {METHODS[name]}: β bias={global_residual.mean():+.3f}°, "
                   f"MAE={np.abs(global_residual).mean():.3f}°", flush=True)
-            if in_window.any():
-                residual = global_residual[in_window]
-                lo, hi = minimum_interval_68(residual)
-                metrics = {"bias_deg": float(residual.mean()), "mae_deg": float(np.abs(residual).mean()),
-                           "interval_68_deg": [lo, hi], "interval_68_width_deg": hi - lo}
-                window_results[split]["models"][name] = metrics
-                print(f"    {low:g}–{high:g}° ({len(residual):,} events): "
-                      f"width={hi - lo:.3f}°, MAE={metrics['mae_deg']:.3f}°, bias={metrics['bias_deg']:+.3f}°",
+            window = window_metrics(global_residual, truth)
+            if window["n"]:
+                window_results[split]["n"] = window["n"]
+                window_results[split]["models"][name] = {
+                    "bias_deg": window["mean"], "mae_deg": window["mae"],
+                    "interval_68_deg": window["interval_68"], "interval_68_width_deg": window["interval_68_width"],
+                }
+                print(f"    {low:g}–{high:g}° ({window['n']:,} events): "
+                      f"width={window['interval_68_width']:.3f}°, MAE={window['mae']:.3f}°, bias={window['mean']:+.3f}°",
                       flush=True)
             for i, (n, mean, mae, se) in enumerate(zip(counts, means, maes, ses, strict=True)):
                 rows.append({"split": split, "model": name, "low_deg": EDGES[i], "high_deg": EDGES[i + 1],

@@ -273,3 +273,45 @@ tail -n 50 "$DATA/lnn-beta-report-$REPORT.out"
 RESULTS="$DATA/runs_centered/weighted_qat_beta_trials"
 ls -lh "$RESULTS/"{val_comparison.png,test_comparison.png,beta_bias.pdf,beta_bins.csv,beta_window.json}
 ```
+
+## Acceptance weight repeats and frozen readouts
+
+Array tasks 2 and 3 repeat acceptance weighting for seeds 43 and 44. They
+train for 1,000 epochs and check their initialization and settings against
+each seed's existing unweighted learnable model. A follow-up job summarizes
+paired width, MAE and absolute bias on validation and test across seeds 42–44.
+It reports the full split for all targets and true β of 75°–105° for β.
+
+The independent frozen readout job extracts the 140 Boolean features from the
+seed-42 acceptance-weighted checkpoint. It fits a floating-point weighted
+least-squares readout and uses that fit to initialize a readout with a 32-unit
+ReLU residual. Both heads use the same acceptance-weighted loss and feature
+matrix. All 100 nonlinear training epochs run, with model selection on
+weighted validation MSE. The report also includes the original 8-bit readout
+and QKeras.
+
+```bash
+cd ~/smart-pixels-ml
+git switch wip-mila
+git pull --ff-only origin wip-mila
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+module load anaconda3/2026.7
+conda activate "$DATA/torchlogix_regression_env"
+
+REPEATS=$(sbatch --parsable --array=2-3 lnn_regression/della_beta_trials.sbatch)
+REPEATS=${REPEATS%%;*}
+SUMMARY=$(sbatch --parsable --dependency="afterok:$REPEATS" lnn_regression/della_beta_seed_summary.sbatch)
+PROBE=$(sbatch --parsable lnn_regression/della_frozen_readout_probe.sbatch)
+printf '%s %s %s\n' "$REPEATS" "${SUMMARY%%;*}" "${PROBE%%;*}" > "$DATA/weighted_qat_beta_followup.jobs"
+printf 'Seed repeats %s\nSeed summary %s\nFrozen readouts %s\n' "$REPEATS" "$SUMMARY" "$PROBE"
+```
+
+```bash
+DATA=/scratch/gpfs/IOJALVO/mb7126/lnn_regression
+read -r REPEATS SUMMARY PROBE < "$DATA/weighted_qat_beta_followup.jobs"
+sacct -j "$REPEATS,$SUMMARY,$PROBE" --format=JobID,JobName%20,State,ExitCode,Elapsed
+tail -n 45 "$DATA/lnn-beta-seeds-$SUMMARY.out"
+tail -n 45 "$DATA/lnn-readout-$PROBE.out"
+ls -lh "$DATA/runs_centered/weighted_qat_beta_seed_repeats/"{seed_summary.json,paired_seeds.csv}
+ls -lh "$DATA/runs_centered/weighted_qat_frozen_readout/"{metrics.json,test_comparison.png,beta_bias.pdf}
+```

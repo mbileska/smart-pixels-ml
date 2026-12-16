@@ -155,6 +155,16 @@ def acceptance_profile(folder, batch_size, expected_rows):
             "window_events": inside, "train_events": seen, "normalizer": normalizer}
 
 
+def beta_weights(cot_beta, acceptance):
+    return torch.where(cot_beta.abs() <= BETA_COT_LIMIT,
+                       acceptance["relative_weight"], 1.0) / acceptance["normalizer"]
+
+
+def acceptance_mse(prediction, target, beta_weight):
+    squared = (prediction - target).square()
+    return (squared[:, :2].sum(dim=1) + beta_weight * squared[:, 2]).mean() / 3
+
+
 def loss_on_batch(model, x, y, center, scale, device, acceptance=None):
     x = torch.from_numpy(x).to(device)
     truth = torch.from_numpy(y[:, SLIM_INDICES]).to(device)
@@ -162,10 +172,7 @@ def loss_on_batch(model, x, y, center, scale, device, acceptance=None):
     pred = model(x)
     if acceptance is None:
         return F.mse_loss(pred, y)
-    squared = (pred - y).square()
-    beta_weight = torch.where(truth[:, 2].abs() <= BETA_COT_LIMIT,
-                              acceptance["relative_weight"], 1.0) / acceptance["normalizer"]
-    return (squared[:, :2].sum(dim=1) + beta_weight * squared[:, 2]).mean() / 3
+    return acceptance_mse(pred, y, beta_weights(truth[:, 2], acceptance))
 
 
 @torch.inference_mode()
@@ -203,7 +210,7 @@ def main():
     parser.add_argument("--quantization", type=Path, required=True)
     parser.add_argument("--wiring", choices=("fixed", "learnable"), required=True)
     parser.add_argument("--variant", choices=VARIANTS, default="base")
-    parser.add_argument("--reference", type=Path, help="Seed-42 learnable checkpoint for a paired β trial")
+    parser.add_argument("--reference", type=Path, help="Same-seed learnable checkpoint for a paired β trial")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--check-only", action="store_true", help="Verify the real warm start and one backward pass")
     parser.add_argument("--epochs", type=int, default=1000)
@@ -280,7 +287,7 @@ def main():
             train_rows += len(y)
         model.eval()
         val_sum, val_rows = 0., 0
-        # Use the same unweighted checkpoint selection as the seed-42 control.
+        # Use the same unweighted checkpoint selection as the paired control.
         with torch.no_grad():
             for x, y in split_batches(args.data / "val", args.batch_size):
                 val_sum += loss_on_batch(model, x, y, center_tensor, scale_tensor, device).item() * len(y)

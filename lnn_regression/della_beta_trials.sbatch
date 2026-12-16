@@ -16,8 +16,14 @@ cd "$SLURM_SUBMIT_DIR"
 export MPLCONFIGDIR="$DATA/mplconfig"
 RUNS="$DATA/runs_centered"
 REFERENCE="$RUNS/conv1d_slim_weighted_qat_learnable"
-VARIANTS=(beta_acceptance beta_y10)
-VARIANT=${VARIANTS[SLURM_ARRAY_TASK_ID]}
+case "$SLURM_ARRAY_TASK_ID" in
+  0) SEED=42; VARIANT=beta_acceptance ;;
+  1) SEED=42; VARIANT=beta_y10 ;;
+  2) SEED=43; VARIANT=beta_acceptance ;;
+  3) SEED=44; VARIANT=beta_acceptance ;;
+  *) echo "Unknown β trial $SLURM_ARRAY_TASK_ID" >&2; exit 1 ;;
+esac
+if [[ "$SEED" != 42 ]]; then REFERENCE="${REFERENCE}_s$SEED"; fi
 OUT="${REFERENCE}_$VARIANT"
 
 mkdir -p "$OUT" "$MPLCONFIGDIR"
@@ -38,4 +44,4 @@ python -u -m lnn_regression.weighted_train \
   --data "$DATA/prepared/2frame_2bit" --checkpoint "$RUNS/conv1d_slim_charge_sum/best.pt" \
   --quantization "$RUNS/conv1d_slim_fixed_probe/quantization.json" --reference "$REFERENCE/best.pt" \
   --out "$OUT" --wiring learnable --variant "$VARIANT" \
-  --device cuda --epochs 1000 --batch-size 5000 --seed 42 --lr 0.0003
+  --device cuda --epochs 1000 --batch-size 5000 --seed "$SEED" --lr 0.0003
